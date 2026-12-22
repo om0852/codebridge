@@ -41,6 +41,19 @@ Pull Docker images yourself first. Packages built for Windows or macOS may not w
 Copies are kept for 30 days in `~/.codebridge`, outside the project. Undo refuses to overwrite newer work.
 Files written by a check into a `--writable` folder are not covered by undo.
 
+## Memory
+AI apps share what they learn about a project, so you do not have to explain it again when you switch apps.
+
+    codebridge memory shop                                  # what is remembered, and the latest changes
+    codebridge memory shop add "Never edit payments/"       # a rule; or add --kind decision, --kind fact
+    codebridge memory shop edit m1a2b3 "New text"
+    codebridge memory shop remove m1a2b3
+    codebridge memory shop undo c12ab34cd
+    codebridge memory shop clear --yes                      # deletes everything, including the history
+
+AI apps can add decisions and facts by themselves; only you can set rules. Memory stays on this computer, outside the project.
+Do not save secrets in it. A removed item stays in the history until you clear the memory.
+
 ## Put the server online
     docker build -t codebridge-server .
     docker run -d --restart unless-stopped -p 127.0.0.1:8787:8787 -v codebridge:/data \
@@ -68,7 +81,7 @@ More invites, from your own computer: allow your own address under Network Acces
 - Limits are enforced on the PC, so the server cannot widen them. Settings live outside every project.
 - Files outside the project, common secret files and `.git` are blocked. Common key formats are hidden in output.
 - Editor and tool folders such as `.vscode` can be read but not changed, because they may run by themselves.
-- The server stores no file names, file contents or tool arguments. They do pass through it in readable form.
+- The server stores no file names, file contents, project memory or tool arguments. They do pass through it in readable form.
 
 ## Known limits
 - AI can still write bad or harmful code into normal project files. Review changes before running them outside a check.

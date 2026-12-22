@@ -23,6 +23,8 @@ export type Project = z.infer<typeof Project>;
 const Config = z.object({
   relay: z.object({ url: z.string(), deviceId: z.string(), privateKey: z.string() }).optional(),
   projects: z.array(Project).default([]),
+  /** Projects no longer shared, oldest first, so that adding a folder again brings its memory and history back. */
+  removed: z.array(z.object({ id: z.string(), path: z.string() })).optional(),
 });
 export type Config = z.infer<typeof Config>;
 
@@ -72,7 +74,14 @@ export function addProject(c: Config, folder: string, name?: string, readOnly = 
   const finalName = name ?? path.basename(real);
   if (!/^[\w .-]{1,80}$/.test(finalName)) throw new ToolError('Project names can use letters, numbers, spaces, dots, dashes and underscores.');
   if (c.projects.some(p => p.name.toLowerCase() === finalName.toLowerCase())) throw new ToolError(`A project called "${finalName}" already exists.`);
-  const p: Project = { id: crypto.randomBytes(8).toString('hex'), name: finalName, path: real, mode: readOnly ? 'read-only' : 'edit', checks: {} };
+  const known = c.removed?.findLast(r => r.path === real);
+  if (known) c.removed = c.removed!.filter(r => r.path !== real);
+  const p: Project = { id: known?.id ?? crypto.randomBytes(8).toString('hex'), name: finalName, path: real, mode: readOnly ? 'read-only' : 'edit', checks: {} };
   c.projects.push(p);
   return p;
+}
+
+export function removeProject(c: Config, p: Project): void {
+  c.projects = c.projects.filter(x => x !== p);
+  c.removed = [...(c.removed ?? []).filter(r => r.path !== p.path), { id: p.id, path: p.path }].slice(-50);
 }

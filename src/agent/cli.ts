@@ -6,11 +6,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { buildMcpServer } from '../shared/tools.js';
-import { addProject, loadConfig, projectState, saveConfig, stateDir, type Config, type Project } from './config.js';
+import { addProject, loadConfig, projectState, removeProject, saveConfig, stateDir, type Config, type Project } from './config.js';
 import { connect } from './connection.js';
 import { execute } from './executor.js';
 import { listChanges, pruneChanges, undoChange } from './journal.js';
 import { tryLock, withLock } from './lock.js';
+import { clearMemory, describeMemory, memoryFile, MemoryFileError, readMemory, undoMemory, updateMemory, USER, type Kind } from './memory.js';
 import { findSandbox } from './sandbox.js';
 
 const HELP = `CodeBridge: let AI chats and IDEs work on a project, with undo for every file change.
@@ -28,6 +29,12 @@ const HELP = `CodeBridge: let AI chats and IDEs work on a project, with undo for
   codebridge changes <project>                          List AI changes
   codebridge undo <project> <change-id>                 Undo one change
   codebridge undo <project> --last N                    Undo the latest N changes
+  codebridge memory <project>                           Show what AI apps remember
+  codebridge memory <project> add "<text>" [--kind rule|decision|fact]
+  codebridge memory <project> edit <item-id> "<text>"
+  codebridge memory <project> remove <item-id>
+  codebridge memory <project> undo <change-id>
+  codebridge memory <project> clear --yes               Delete all memory and its history
   codebridge status                                     Show the setup`;
 
 const say = (m: string): void => { process.stdout.write(`${m}\n`); };
@@ -37,6 +44,46 @@ function find(c: Config, name: string | undefined): Project {
   const p = c.projects.find(x => x.name.toLowerCase() === name.toLowerCase());
   if (!p) throw new UsageError(`There is no project called "${name}".`);
   return p;
+}
+
+async function memory(p: Project, [action, x, y, ...extra]: string[], kind: string, yes: boolean | undefined): Promise<string> {
+  const usage = (rest: string) => new UsageError(`Usage: codebridge memory <project> ${rest}`);
+  const locked = <T>(fn: () => T) => withLock(path.join(projectState(p), 'lock'), performance.now() + 10_000, fn);
+  const none = { add: [], replace: [], remove: [] };
+  try {
+    switch (action) {
+      case undefined: return await locked(() => describeMemory(readMemory(p)));
+      case 'add': {
+        // More words than expected usually means forgotten quotes; saving only the first would lose text.
+        if (!x || y !== undefined) throw usage('add "<text>" [--kind rule|decision|fact]');
+        if (!['rule', 'decision', 'fact'].includes(kind)) throw new UsageError('--kind must be rule, decision or fact.');
+        const { entry } = await locked(() => updateMemory(p, { ...none, add: [{ kind: kind as Kind, text: x }] }, USER));
+        return entry ? `Saved. Change ID ${entry.id}.` : 'Already saved.';
+      }
+      case 'edit': {
+        if (!x || !y || extra.length) throw usage('edit <item-id> "<text>"');
+        return `Saved. Change ID ${(await locked(() => updateMemory(p, { ...none, replace: [{ id: x, text: y }] }, USER))).entry!.id}.`;
+      }
+      case 'remove': {
+        if (!x || y !== undefined) throw usage('remove <item-id>');
+        return `Removed. Change ID ${(await locked(() => updateMemory(p, { ...none, remove: [x] }, USER))).entry!.id}.`;
+      }
+      case 'undo': {
+        if (!x || y !== undefined) throw usage('undo <change-id>');
+        return `Undone. Change ID ${(await locked(() => undoMemory(p, x))).id}.`;
+      }
+      case 'clear': {
+        if (x !== undefined) throw usage('clear --yes');
+        if (!yes) throw new UsageError(`This deletes all memory of "${p.name}" and its history for good. Add --yes to do it.`);
+        await locked(() => clearMemory(p));
+        return `Memory of "${p.name}" was deleted.`;
+      }
+      default: throw usage('[add|edit|remove|undo|clear]');
+    }
+  } catch (e) {
+    if (e instanceof MemoryFileError) throw new Error(`Project memory could not be read, so nothing was changed. Check this file: ${memoryFile(p)}`);
+    throw e;
+  }
 }
 
 async function pair(url: string | undefined): Promise<void> {
@@ -67,11 +114,11 @@ async function pair(url: string | undefined): Promise<void> {
 async function main(argv: string[]): Promise<void> {
   const split = argv.indexOf('--');
   const command = split < 0 ? [] : argv.slice(split + 1);
-  const { values: v, positionals: [cmd, a, b] } = parseArgs({
+  const { values: v, positionals: [cmd, a, b, ...rest] } = parseArgs({
     args: split < 0 ? argv : argv.slice(0, split), allowPositionals: true,
     options: {
       name: { type: 'string' }, 'read-only': { type: 'boolean' }, writable: { type: 'string', multiple: true }, timeout: { type: 'string' },
-      image: { type: 'string' }, project: { type: 'string' }, client: { type: 'string' }, last: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+      image: { type: 'string' }, project: { type: 'string' }, client: { type: 'string' }, last: { type: 'string' }, kind: { type: 'string' }, yes: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     },
   });
   if (!cmd || v.help || cmd === 'help') return say(HELP);
@@ -79,9 +126,11 @@ async function main(argv: string[]): Promise<void> {
   switch (cmd) {
     case 'add': {
       if (!a) throw new UsageError('Usage: codebridge add <folder>');
+      const before = c.removed?.length ?? 0;
       const p = addProject(c, a, v.name, v['read-only']);
+      const back = (c.removed?.length ?? 0) < before;
       saveConfig(c);
-      return say(`Sharing "${p.name}" (${p.mode}): ${p.path}\nIf "codebridge start" is already running, restart it so web chats see this project.`);
+      return say(`Sharing "${p.name}" (${p.mode}): ${p.path}\nIf "codebridge start" is already running, restart it so web chats see this project.${back ? `\nIts earlier memory, notes and saved changes are back. "codebridge memory ${p.name} clear" deletes the memory.` : ''}`);
     }
     case 'mode': {
       const p = find(c, a);
@@ -100,7 +149,8 @@ async function main(argv: string[]): Promise<void> {
       if (!findSandbox(p.checks[b])) say(v.image ? 'Note: Docker is not running, so it will not work yet.' : 'Note: no sandbox was found, so it will not work yet. Install "bubblewrap" (Linux, WSL) or use --image with Docker.');
       return;
     }
-    case 'remove': { const p = find(c, a); c.projects = c.projects.filter(x => x !== p); saveConfig(c); return say(`Stopped sharing "${p.name}". Its files were not touched.`); }
+    case 'remove': { const p = find(c, a); removeProject(c, p); saveConfig(c); return say(`Stopped sharing "${p.name}". Its files were not touched. Its memory is kept on this computer in case you add it again; to delete it, add it again and run "codebridge memory ${p.name} clear --yes".`); }
+    case 'memory': return say(await memory(find(c, a), b === undefined ? [] : [b, ...rest], v.kind ?? 'rule', v.yes));
     case 'pair': return pair(a);
     case 'start': {
       if (!c.projects.length) throw new UsageError('Share a project first: codebridge add <folder>');

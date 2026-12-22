@@ -7,13 +7,15 @@ export type Access = 'read' | 'write';
 const project = z.string().max(200).optional()
   .describe('Project name from project_info. Only needed when more than one project is shared.');
 const path = z.string().min(1).max(1000).describe('File path relative to the project folder, with forward slashes.');
+const memoryId = z.string().regex(/^m[0-9a-f]{6}$/);
+const memoryText = z.string().min(1).max(500);
 const version = z.string().max(64).describe('The version that read_file returned. Rejected if the file has changed since.');
 
 /** One definition list for the relay, the IDE server and the agent's own argument validation. */
 export const TOOLS = {
   project_info: {
     title: 'Project overview', access: 'read',
-    description: 'Shows the shared projects, or for one project its git branch, available checks and handoff notes left by earlier AI sessions. Useful at the start of a task.',
+    description: 'Shows the shared projects, or for one project its git branch, available checks, project memory and handoff notes left by earlier AI sessions. Call this first in every new chat.',
     schema: z.object({ project }),
   },
   list_files: {
@@ -92,6 +94,16 @@ export const TOOLS = {
     description: 'Restores a file to how it was before one change. Refused if the file has been changed again since.',
     schema: z.object({ project, change_id: z.string().regex(/^[a-z0-9-]{1,60}$/) }),
   },
+  update_memory: {
+    title: 'Update project memory', access: 'write', destructive: true,
+    description: 'Saves lasting knowledge about the project that every AI app will see: decisions with their reason (such as "Use MongoDB, because the owner prefers Atlas") and facts that are hard to find in the code (such as "Staging resets every night"). Send all changes in one call, at most 10. Do not save progress (use save_handoff), secrets, or anything the code already shows.',
+    schema: z.object({
+      project,
+      add: z.array(z.object({ kind: z.enum(['decision', 'fact']), text: memoryText })).max(10).default([]),
+      replace: z.array(z.object({ id: memoryId, text: memoryText })).max(10).default([]).describe('Corrects items, using the IDs that project_info shows.'),
+      remove: z.array(memoryId).max(10).default([]).describe('IDs of items that are no longer true.'),
+    }),
+  },
   save_handoff: {
     title: 'Save handoff note', access: 'write', destructive: false,
     description: 'Saves a note on the user\'s computer so another AI chat or IDE can continue the work. project_info shows it.',
@@ -113,7 +125,9 @@ export function buildMcpServer(
   access: Access,
   call: (tool: ToolName, args: Record<string, unknown>) => Promise<ToolResult>,
 ): McpServer {
-  const server = new McpServer({ name: 'codebridge', version: '0.1.0' });
+  const server = new McpServer({ name: 'codebridge', version: '0.1.0' }, {
+    instructions: `Call project_info before other tools. It holds what earlier AI sessions and the user decided.${access === 'write' ? ' When something lasting is decided, save it with update_memory.' : ''}`,
+  });
   for (const [name, t] of Object.entries(TOOLS) as [ToolName, (typeof TOOLS)[ToolName]][]) {
     if (access === 'read' && t.access === 'write') continue;
     server.registerTool(name, {

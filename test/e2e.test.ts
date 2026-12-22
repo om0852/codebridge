@@ -96,7 +96,7 @@ test('full journey: sign up, pair, connect an AI app, edit, undo', async () => {
   assert.equal(t.status, 200);
   for (const modern of [false, true]) {
     const m = await mcp(t.j.access_token, modern);
-    assert.equal((await m.c.listTools()).tools.length, 13);
+    assert.equal((await m.c.listTools()).tools.length, 14);
     const read = await m.call('read_file', { path: 'app.js' });
     assert.match((await m.call('read_files', { paths: ['app.js', 'nope.js'] })).text, /let total = 1;[\s\S]*Not read: "nope\.js" does not exist/);
     const e = await m.call('edit_file', { path: 'app.js', version: /version (\w+)/.exec(read.text)![1], edits: [{ start_line: 1, end_line: 1, new_text: 'let total = 2;' }] });
@@ -182,6 +182,12 @@ test('an IDE can use the same project without the server', async () => {
   const c = new Client({ name: 'ide', version: '1' });
   await c.connect(new StdioClientTransport({ command: process.execPath, args: [CLI, 'mcp', '--client', 'Antigravity'], env: env as Record<string, string> }));
   await c.callTool({ name: 'save_handoff', arguments: { summary: 'From the IDE' } });
+  const web = await mcp((await tokenCall((await connectApp('write', 'Claude')).form)).j.access_token);
+  assert.ok(!(await web.call('update_memory', { add: [{ kind: 'decision', text: 'Use tabs, agreed in chat' }] })).isError);
+  const seen = (await c.callTool({ name: 'project_info', arguments: {} })).content as { text: string }[];
+  assert.match(seen[0]!.text, /decision: Use tabs, agreed in chat \(Claude, /);
+  assert.match(c.getInstructions() ?? '', /project_info/);
+  assert.ok(!JSON.stringify(await stored.dump()).includes('Use tabs'), 'the server does not store memory');
   const m = await mcp((await tokenCall((await connectApp('read')).form)).j.access_token);
   assert.match((await m.call('project_info')).text, /Antigravity[\s\S]*From the IDE/);
   await c.close();
