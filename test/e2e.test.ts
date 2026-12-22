@@ -96,8 +96,9 @@ test('full journey: sign up, pair, connect an AI app, edit, undo', async () => {
   assert.equal(t.status, 200);
   for (const modern of [false, true]) {
     const m = await mcp(t.j.access_token, modern);
-    assert.equal((await m.c.listTools()).tools.length, 12);
+    assert.equal((await m.c.listTools()).tools.length, 13);
     const read = await m.call('read_file', { path: 'app.js' });
+    assert.match((await m.call('read_files', { paths: ['app.js', 'nope.js'] })).text, /let total = 1;[\s\S]*Not read: "nope\.js" does not exist/);
     const e = await m.call('edit_file', { path: 'app.js', version: /version (\w+)/.exec(read.text)![1], edits: [{ start_line: 1, end_line: 1, new_text: 'let total = 2;' }] });
     assert.ok(!e.isError, e.text);
     assert.equal(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), 'let total = 2;\n');

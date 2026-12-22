@@ -27,12 +27,17 @@ export const TOOLS = {
   },
   read_file: {
     title: 'Read file', access: 'read',
-    description: 'Reads a text file with line numbers and returns the version needed to change it. Long files are returned in parts.',
+    description: 'Reads a text file with line numbers and returns the version needed to change it. Long files are returned in parts. For more than one file use read_files.',
     schema: z.object({
       project, path,
       start_line: z.number().int().min(1).default(1),
       max_lines: z.number().int().min(1).max(2000).default(600),
     }),
+  },
+  read_files: {
+    title: 'Read several files', access: 'read',
+    description: 'Reads up to 20 text files in one request, each with line numbers and the version needed to change it. Prefer this to repeated read_file calls, because the user may have to approve every call. Very long files are cut; continue those with read_file.',
+    schema: z.object({ project, paths: z.array(path).min(1).max(20).describe('File paths relative to the project folder, with forward slashes.') }),
   },
   search_files: {
     title: 'Search files', access: 'read',

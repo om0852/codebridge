@@ -108,6 +108,27 @@ test('stale edits are refused; every change can be undone and redone', async () 
   assert.equal(get('new/deep/b.txt'), 'user edit');
 });
 
+test('several files are read in one call, with the same limits for each', async () => {
+  const key = `ghp_${'a1B2'.repeat(9)}`;
+  put('a.txt', 'one\n'); put('b/c.txt', `k ${key}\n`); put('.env', 'S=hunter2'); put('bin', Buffer.from([1, 0, 2]));
+  fs.writeFileSync(path.join(base, 'near.txt'), 'private');
+  const t = await ok('read_files', { paths: ['b/c.txt', '.env', '../near.txt', 'bin', 'gone', 'a.txt', 'a.txt'] });
+  assert.ok(t.includes(`a.txt  version ${await ver('a.txt')}`) && t.includes('1\tone') && t.includes(REDACTED));
+  assert.ok(!t.includes(key) && !t.includes('hunter2') && !t.includes('private'));
+  assert.equal(t.match(/Not read: /g)!.length, 4);
+  assert.equal(t.match(/1\tone/g)!.length, 1, 'a repeated path is read once');
+  assert.ok(t.indexOf('b/c.txt  version') < t.indexOf('a.txt  version'), 'in the order asked');
+  await bad('read_files', { paths: ['.env', 'gone'] }, /gone/);
+  await bad('read_files', { paths: [] }, /Invalid/); await bad('read_files', { paths: Array(21).fill('a.txt') }, /Invalid/);
+  assert.ok(!(await run('read_files', { paths: ['a.txt'] }, { access: 'read' })).isError);
+
+  // A long file is cut, short ones next to it are not.
+  put('long', 'x'.repeat(99).concat('\n').repeat(5000)); put('wide', 'y'.repeat(300_000));
+  const many = await ok('read_files', { paths: ['long', 'wide', 'a.txt'] });
+  assert.ok(many.length < 110_000 && many.length > 80_000, String(many.length));
+  assert.match(many, /Continue with read_file and start_line \d+/); assert.match(many, /line cut off: 300000/); assert.match(many, /1\tone/);
+});
+
 test('mass deletion stops', async () => {
   for (let i = 0; i < 21; i++) put(`f${i}`, String(i));
   for (let i = 0; i < 20; i++) await ok('delete_file', { path: `f${i}`, version: await ver(`f${i}`) });

@@ -17,6 +17,8 @@ interface Ctx { p: Project; client: string; deadline: number }
 type Handler<T extends ToolName> = (a: Args<T>, c: Ctx) => Promise<string> | string;
 
 const MAX_OUT = 40_000;
+/** For all files of one read_files call together. */
+const MAX_OUT_MANY = 100_000;
 const clip = (t: string, hint: string) => t.length <= MAX_OUT ? t : `${t.slice(0, MAX_OUT)}\n[Cut off here. ${hint}]`;
 const numbered = (lines: string[], from: number) => lines.map((l, i) => `${from + i}\t${stripEol(l)}`).join('\n');
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
@@ -28,6 +30,22 @@ function load(p: Project, rel: string, use: 'read' | 'write', version?: string) 
   const v = versionOf(f.data);
   if (version !== undefined && version !== v) throw new ToolError(`"${r.rel}" has changed since you read it (now version ${v}). Read it again before changing it.`);
   return { ...r, ...f, version: v };
+}
+/** Part of a loaded file with line numbers, at most about `room` characters. */
+function show(f: ReturnType<typeof load>, start: number, max: number, room: number): string {
+  const lines = splitLines(redact(f.text.replace(/^\uFEFF/, '')));
+  const head = `${f.rel}  version ${f.version}  ${plural(lines.length, 'line')}`;
+  if (!lines.length) return `${head}\n(empty file)`;
+  if (start > lines.length) throw new ToolError(`"${f.rel}" has only ${plural(lines.length, 'line')}.`);
+  const part: string[] = [];
+  let size = 0;
+  for (const l of lines.slice(start - 1, start - 1 + max)) {
+    size += l.length + 8;
+    if (size > room && part.length) break;
+    part.push(l.length > room ? `${l.slice(0, Math.min(2000, room))} [line cut off: ${l.length} characters]` : l);
+  }
+  const end = start + part.length - 1;
+  return `${head}\n${numbered(part, start)}${end < lines.length ? `\n[Lines ${end + 1}-${lines.length} not shown. Continue with read_file and start_line ${end + 1}.]` : ''}`;
 }
 function rejectMarker(text: string) {
   if (text.includes(REDACTED)) throw new ToolError(`The new text contains "${REDACTED}". That marks a hidden key, and saving it would destroy the real one. Leave those lines out of the edit.`);
@@ -55,21 +73,22 @@ const handlers: { [T in ToolName]: Handler<T> } = {
     return clip(`${plural(files.length, 'file')}${files.length > shown.length ? `, showing the first ${shown.length}; narrow it with path or glob` : ''}\n${shown.join('\n')}`, 'Narrow it with path or glob.');
   },
 
-  read_file(a, { p }) {
-    const f = load(p, a.path, 'read');
-    const lines = splitLines(redact(f.text.replace(/^\uFEFF/, '')));
-    const head = `${f.rel}  version ${f.version}  ${plural(lines.length, 'line')}`;
-    if (!lines.length) return `${head}\n(empty file)`;
-    if (a.start_line > lines.length) throw new ToolError(`"${f.rel}" has only ${plural(lines.length, 'line')}.`);
-    const part: string[] = [];
-    let size = 0;
-    for (const l of lines.slice(a.start_line - 1, a.start_line - 1 + a.max_lines)) {
-      size += l.length + 8;
-      if (size > MAX_OUT && part.length) break;
-      part.push(l.length > MAX_OUT ? `${l.slice(0, 2000)} [line cut off: ${l.length} characters]` : l);
-    }
-    const end = a.start_line + part.length - 1;
-    return `${head}\n${numbered(part, a.start_line)}${end < lines.length ? `\n[Lines ${end + 1}-${lines.length} not shown. Continue with start_line ${end + 1}.]` : ''}`;
+  read_file: (a, { p }) => show(load(p, a.path, 'read'), a.start_line, a.max_lines, MAX_OUT),
+
+  read_files(a, { p }) {
+    // One bad file must not cost the user another approval for the good ones.
+    const items = [...new Set(a.paths)].map(name => {
+      try { return { f: load(p, name, 'read'), out: '' }; } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        return { f: undefined, out: `Not read: ${e instanceof ToolError ? e.message : `"${name}" could not be opened${code ? ` (${code})` : ''}.`}` };
+      }
+    });
+    const good = items.flatMap(i => i.f ? [{ i, f: i.f }] : []).sort((x, y) => x.f.text.length - y.f.text.length);
+    if (!good.length) throw new ToolError(items.map(i => i.out).join('\n'));
+    // Short files first, so that what they do not need goes to the long ones.
+    let room = MAX_OUT_MANY;
+    good.forEach(({ i, f }, n) => { i.out = show(f, 1, Infinity, Math.floor(room / (good.length - n))); room = Math.max(0, room - i.out.length); });
+    return items.map(i => i.out).join('\n\n');
   },
 
   async search_files(a, { p, deadline }) {
@@ -188,7 +207,7 @@ export async function execute(tool: string, raw: Record<string, unknown>, ctx: C
   const client = ctx.client.replace(/[^\w .()-]/g, '').slice(0, 60) || 'unknown';
   let where: string | undefined;
   const finish = (r: ToolResult): ToolResult => {
-    logActivity({ client, tool, project: where, path: typeof raw.path === 'string' ? raw.path : undefined, ok: !r.isError });
+    logActivity({ client, tool, project: where, path: typeof raw.path === 'string' ? raw.path : Array.isArray(raw.paths) ? raw.paths.slice(0, 20).map(String).join(', ') : undefined, ok: !r.isError });
     return r;
   };
   try {
